@@ -300,7 +300,7 @@ export default function App() {
 
     setSubmittedRecord(res.record)
     setView('submitted')
-    window.scrollTo({ top: 0, behavior: 'smooth' })
+    window.scrollTo({ top: 0, behavior: 'auto' })
   }
 
   const handleCopy = async (text: string) => {
@@ -642,22 +642,54 @@ export default function App() {
 
         {/* ==================== SUBMITTED VIEW ==================== */}
         {view === 'submitted' && submittedRecord && (
-          <section className="mx-auto max-w-3xl space-y-6">
-            <div className="rounded-3xl border border-teal-200 bg-white p-6 text-center shadow-xs sm:p-8">
-              <div className="mx-auto mb-3 inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-teal-50 text-teal-700 ring-1 ring-teal-200">
-                <CheckCircle2 className="h-8 w-8" />
+          <section className="mx-auto max-w-3xl space-y-6 py-4 sm:py-6">
+            <div className="animate-submit-pop rounded-3xl border border-emerald-200 bg-white p-7 text-center shadow-sm sm:p-10">
+              <div className="relative mx-auto mb-5 flex h-24 w-24 items-center justify-center">
+                <span className="animate-check-ring pointer-events-none absolute inset-0 rounded-full bg-emerald-400/35" />
+                <span className="relative flex h-24 w-24 items-center justify-center rounded-full bg-emerald-50">
+                  <svg viewBox="0 0 80 80" className="h-20 w-20" fill="none" aria-hidden="true">
+                    <circle
+                      cx="40"
+                      cy="40"
+                      r="36"
+                      stroke="#059669"
+                      strokeWidth="4.5"
+                      strokeLinecap="round"
+                      className="animate-check-circle"
+                    />
+                    <path
+                      d="M25 41.5L35.2 51.5L55.5 30"
+                      stroke="#059669"
+                      strokeWidth="5.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      className="animate-check-mark"
+                    />
+                  </svg>
+                </span>
               </div>
-              <h1 className="text-2xl font-extrabold tracking-tight text-slate-900 sm:text-3xl">
-                Thank you! Approval Saved
-              </h1>
-              <p className="mx-auto mt-2 max-w-lg text-sm text-slate-600">
-                Your choices have been saved permanently. Deep can see them immediately in the Admin dashboard—no need
-                to share any link.
-              </p>
-              <div className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800 ring-1 ring-emerald-200">
+
+              <div className="mb-3 inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3.5 py-1 text-xs font-bold uppercase tracking-wider text-emerald-800 ring-1 ring-emerald-200">
                 <Database className="h-3.5 w-3.5" />
-                Stored permanently in Supabase
+                Confirmed &amp; Saved
               </div>
+
+              <h1 className="text-2xl font-extrabold tracking-tight text-slate-900 sm:text-3xl">
+                All Done! Approval Submitted
+              </h1>
+              <p className="mx-auto mt-2.5 max-w-lg text-sm leading-relaxed text-slate-600 sm:text-base">
+                Thank you, <span className="font-semibold text-slate-900">{submittedRecord.reviewerName}</span>. Your
+                approved Apoinza cast has been saved permanently for Deep.{' '}
+                <span className="font-semibold text-emerald-800">You can safely close this page now.</span>
+              </p>
+
+              <p className="mt-3 text-xs text-slate-400">
+                Submitted{' '}
+                {new Date(submittedRecord.submittedAt).toLocaleString('en-IN', {
+                  dateStyle: 'medium',
+                  timeStyle: 'short',
+                })}
+              </p>
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -665,11 +697,15 @@ export default function App() {
                 { label: 'Serious Doctor', id: submittedRecord.seriousDoctorId },
                 { label: 'Funny Doctor', id: submittedRecord.funnyDoctorId },
                 { label: 'Receptionist', id: submittedRecord.receptionistId },
-              ].map((pick) => {
+              ].map((pick, idx) => {
                 const c = findCharacterById(pick.id)
                 if (!c) return null
                 return (
-                  <div key={pick.label} className="rounded-2xl border border-slate-200 bg-white p-2.5 shadow-xs">
+                  <div
+                    key={pick.label}
+                    style={{ animationDelay: `${0.18 + idx * 0.1}s` }}
+                    className="animate-fade-up rounded-2xl border border-slate-200 bg-white p-2.5 shadow-xs"
+                  >
                     <p className="mb-2 px-1 text-[11px] font-bold uppercase tracking-wider text-teal-800">
                       {pick.label}
                     </p>
@@ -679,7 +715,7 @@ export default function App() {
               })}
             </div>
 
-            <div className="flex flex-wrap items-center justify-center gap-3">
+            <div className="animate-fade-up flex flex-wrap items-center justify-center gap-3" style={{ animationDelay: '0.5s' }}>
               <button
                 type="button"
                 onClick={() => handleCopy(buildSummaryText(submittedRecord))}
@@ -696,7 +732,7 @@ export default function App() {
                 }}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-800"
               >
-                Pick Again
+                Change / Pick Again
               </button>
             </div>
           </section>
@@ -1030,6 +1066,21 @@ export default function App() {
                 {submitting ? 'Saving…' : 'Submit Approval'}
               </button>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Submitting Overlay */}
+      {submitting && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-sm"
+        >
+          <div className="animate-submit-pop flex w-full max-w-xs flex-col items-center rounded-3xl bg-white p-7 text-center shadow-2xl">
+            <RefreshCw className="h-9 w-9 animate-spin text-teal-700" />
+            <p className="mt-4 text-base font-extrabold text-slate-900">Submitting Approval…</p>
+            <p className="mt-1 text-xs text-slate-500">Saving your approved cast securely.</p>
           </div>
         </div>
       )}
