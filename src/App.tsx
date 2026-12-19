@@ -642,7 +642,13 @@ export default function App() {
 
         {/* ==================== SUBMITTED VIEW ==================== */}
         {view === 'submitted' && submittedRecord && (
-          <section className="mx-auto max-w-3xl space-y-6 py-4 sm:py-6">
+          <section className="mx-auto max-w-3xl space-y-6 py-2 sm:py-4">
+            {/* Unmistakable Top Banner */}
+            <div className="animate-submit-pop flex items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-5 py-3.5 text-center text-sm font-extrabold tracking-wide text-white shadow-md sm:text-base">
+              <CheckCircle2 className="h-5 w-5 shrink-0" />
+              Submitted successfully
+            </div>
+
             <div className="animate-submit-pop rounded-3xl border border-emerald-200 bg-white p-7 text-center shadow-sm sm:p-10">
               <div className="relative mx-auto mb-5 flex h-24 w-24 items-center justify-center">
                 <span className="animate-check-ring pointer-events-none absolute inset-0 rounded-full bg-emerald-400/35" />
@@ -675,7 +681,7 @@ export default function App() {
               </div>
 
               <h1 className="text-2xl font-extrabold tracking-tight text-slate-900 sm:text-3xl">
-                All Done! Approval Submitted
+                Submitted successfully
               </h1>
               <p className="mx-auto mt-2.5 max-w-lg text-sm leading-relaxed text-slate-600 sm:text-base">
                 Thank you, <span className="font-semibold text-slate-900">{submittedRecord.reviewerName}</span>. Your

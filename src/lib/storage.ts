@@ -105,17 +105,26 @@ export async function submitApprovalToSupabase(params: {
   receptionistId: string
 }): Promise<{ ok: boolean; record?: CastSubmission; error?: string }> {
   const sessionId = getSessionId()
+  const recordId =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `00000000-0000-4000-8000-${Date.now().toString().padStart(12, '0').slice(-12)}`
+  const submittedAt = new Date().toISOString()
+  const reviewerName = params.reviewerName.trim() || 'Co-Founder'
+  const note = params.note.trim()
+
   try {
     const res = await fetch(`${SUPABASE_URL}/rest/v1/cast_approvals`, {
       method: 'POST',
       headers: {
         ...getHeaders(),
-        Prefer: 'return=representation',
+        Prefer: 'return=minimal',
       },
       body: JSON.stringify({
+        id: recordId,
         session_id: sessionId,
-        reviewer_name: params.reviewerName.trim() || 'Co-Founder',
-        note: params.note.trim(),
+        reviewer_name: reviewerName,
+        note,
         serious_doctor_id: params.seriousDoctorId,
         funny_doctor_id: params.funnyDoctorId,
         receptionist_id: params.receptionistId,
@@ -130,17 +139,15 @@ export async function submitApprovalToSupabase(params: {
       return { ok: false, error: msg || `HTTP ${res.status}` }
     }
 
-    const rows = await res.json()
-    const row = Array.isArray(rows) ? rows[0] : rows
     const record: CastSubmission = {
-      id: row?.id || crypto.randomUUID(),
-      sessionId: row?.session_id || sessionId,
-      submittedAt: row?.created_at || new Date().toISOString(),
-      reviewerName: row?.reviewer_name || params.reviewerName || 'Co-Founder',
-      note: row?.note || '',
-      seriousDoctorId: row?.serious_doctor_id || params.seriousDoctorId,
-      funnyDoctorId: row?.funny_doctor_id || params.funnyDoctorId,
-      receptionistId: row?.receptionist_id || params.receptionistId,
+      id: recordId,
+      sessionId,
+      submittedAt,
+      reviewerName,
+      note,
+      seriousDoctorId: params.seriousDoctorId,
+      funnyDoctorId: params.funnyDoctorId,
+      receptionistId: params.receptionistId,
     }
 
     // Also record final submit events for quick per-character totals
