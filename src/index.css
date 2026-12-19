@@ -1,0 +1,31 @@
+@import "tailwindcss";
+
+@layer base {
+  html {
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    background-color: #f6f5f1;
+    color: #0f172a;
+    min-height: 100svh;
+  }
+}
+
+.safe-pb {
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+}
+
+.card-selected {
+  box-shadow:
+    0 0 0 2.5px #0f766e,
+    0 18px 40px -16px rgba(15, 118, 110, 0.28);
+}
+
+.card-idle {
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 10px 26px -18px rgba(15, 23, 42, 0.14);
+}
