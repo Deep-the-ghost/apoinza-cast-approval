@@ -1,18 +1,20 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
+  Activity,
   ArrowLeft,
   ArrowRight,
+  BarChart3,
   Check,
   CheckCircle2,
   ClipboardCheck,
   Copy,
+  Database,
   Download,
   Eye,
   Lock,
   LogOut,
   Mic,
   RefreshCw,
-  Share2,
   ShieldCheck,
   Sparkles,
   Users,
@@ -27,32 +29,20 @@ import {
   type CastRole,
 } from './data/cast'
 import {
-  ADMIN_PASSCODE_HASH,
   buildSummaryText,
-  decodeReceipt,
-  encodeReceipt,
-  fetchCloudSubmissions,
-  isAdminUnlocked,
-  publishSubmissionToCloud,
-  saveLocalSubmission,
-  setAdminUnlocked,
-  sha256Hex,
+  fetchAdminData,
+  getSavedAdminPasscode,
+  logSelectionEvent,
+  saveAdminPasscode,
+  submitApprovalToSupabase,
+  type CastSelectionEvent,
   type CastSubmission,
 } from './lib/storage'
 
 type ViewMode = 'wizard' | 'submitted' | 'admin'
 
-function getInitialRoute(): { view: ViewMode; receipt?: CastSubmission } {
-  const hash = window.location.hash || ''
-  if (hash.startsWith('#/admin')) {
-    return { view: 'admin' }
-  }
-  const receiptMatch = hash.match(/receipt=([A-Za-z0-9\-_]+)/)
-  if (receiptMatch) {
-    const decoded = decodeReceipt(receiptMatch[1])
-    if (decoded) return { view: 'submitted', receipt: decoded }
-  }
-  return { view: 'wizard' }
+function getInitialView(): ViewMode {
+  return (window.location.hash || '').startsWith('#/admin') ? 'admin' : 'wizard'
 }
 
 function CharacterCard({
@@ -178,9 +168,8 @@ function CharacterCard({
 }
 
 export default function App() {
-  const initial = useMemo(() => getInitialRoute(), [])
-  const [view, setView] = useState<ViewMode>(initial.view)
-  const [stepIndex, setStepIndex] = useState(0) // 0=serious, 1=funny, 2=receptionist, 3=review
+  const [view, setView] = useState<ViewMode>(() => getInitialView())
+  const [stepIndex, setStepIndex] = useState(0)
   const [selections, setSelections] = useState<Record<CastRole, string>>({
     seriousDoctor: '',
     funnyDoctor: '',
@@ -189,37 +178,51 @@ export default function App() {
   const [reviewerName, setReviewerName] = useState('')
   const [note, setNote] = useState('')
   const [submitting, setSubmitting] = useState(false)
-  const [submittedRecord, setSubmittedRecord] = useState<CastSubmission | null>(initial.receipt || null)
-  const [cloudSynced, setCloudSynced] = useState<boolean | null>(null)
+  const [submitError, setSubmitError] = useState('')
+  const [submittedRecord, setSubmittedRecord] = useState<CastSubmission | null>(null)
   const [previewChar, setPreviewChar] = useState<CastCharacter | null>(null)
   const [copied, setCopied] = useState(false)
 
   // Admin state
-  const [adminAuth, setAdminAuth] = useState<boolean>(() => isAdminUnlocked())
+  const [adminPasscode, setAdminPasscode] = useState<string>(() => getSavedAdminPasscode())
+  const [adminUnlocked, setAdminUnlocked] = useState<boolean>(false)
   const [passcodeInput, setPasscodeInput] = useState('')
   const [authError, setAuthError] = useState('')
-  const [submissions, setSubmissions] = useState<CastSubmission[]>([])
+  const [approvals, setApprovals] = useState<CastSubmission[]>([])
+  const [events, setEvents] = useState<CastSelectionEvent[]>([])
   const [loadingAdmin, setLoadingAdmin] = useState(false)
-  const [adminCloudOk, setAdminCloudOk] = useState<boolean | null>(null)
-  const [importInput, setImportInput] = useState('')
-  const [importMessage, setImportMessage] = useState('')
-  const [lastSyncedAt, setLastSyncedAt] = useState<string>('')
+  const [lastSyncedAt, setLastSyncedAt] = useState('')
 
   useEffect(() => {
-    const onHashChange = () => {
-      const route = getInitialRoute()
-      setView(route.view)
-      if (route.receipt) setSubmittedRecord(route.receipt)
-    }
+    const onHashChange = () => setView(getInitialView())
     window.addEventListener('hashchange', onHashChange)
     return () => window.removeEventListener('hashchange', onHashChange)
   }, [])
 
-  const loadAdminData = async () => {
+  const loadAdminFromSupabase = async (pass: string, isLoginAttempt = false) => {
+    if (!pass) return
     setLoadingAdmin(true)
-    const { items, cloudOk } = await fetchCloudSubmissions()
-    setSubmissions(items)
-    setAdminCloudOk(cloudOk)
+    setAuthError('')
+    const res = await fetchAdminData(pass)
+    setLoadingAdmin(false)
+
+    if (!res.ok) {
+      if (res.unauthorized) {
+        setAdminUnlocked(false)
+        saveAdminPasscode('')
+        setAdminPasscode('')
+        setAuthError(isLoginAttempt ? 'Incorrect passcode. Please try again.' : '')
+      } else {
+        setAuthError(res.error || 'Could not reach Supabase.')
+      }
+      return
+    }
+
+    setAdminUnlocked(true)
+    setAdminPasscode(pass)
+    saveAdminPasscode(pass)
+    setApprovals(res.approvals)
+    setEvents(res.events)
     setLastSyncedAt(
       new Date().toLocaleTimeString('en-IN', {
         hour: '2-digit',
@@ -227,14 +230,13 @@ export default function App() {
         second: '2-digit',
       }),
     )
-    setLoadingAdmin(false)
   }
 
   useEffect(() => {
-    if (view === 'admin' && adminAuth) {
-      loadAdminData()
+    if (view === 'admin' && adminPasscode && !adminUnlocked) {
+      void loadAdminFromSupabase(adminPasscode, false)
     }
-  }, [view, adminAuth])
+  }, [view, adminPasscode, adminUnlocked])
 
   const goAdmin = () => {
     window.location.hash = '#/admin'
@@ -251,6 +253,17 @@ export default function App() {
   const currentStep = stepIndex < 3 ? SELECTION_STEPS[stepIndex] : null
   const canProceed = currentStep ? Boolean(selections[currentStep.key]) : true
   const progressPct = ((stepIndex + 1) / 4) * 100
+
+  const handleSelectCharacter = (role: CastRole, char: CastCharacter) => {
+    setSelections((prev) => ({ ...prev, [role]: char.id }))
+    // Immediately record selection click in Supabase
+    void logSelectionEvent(role, char.id, char.name, 'select')
+  }
+
+  const handlePreviewCharacter = (char: CastCharacter, role = 'patient') => {
+    setPreviewChar(char)
+    void logSelectionEvent(role, char.id, char.name, 'preview')
+  }
 
   const handleNext = () => {
     if (stepIndex < 3 && canProceed) {
@@ -269,39 +282,30 @@ export default function App() {
   const handleSubmit = async () => {
     if (!selections.seriousDoctor || !selections.funnyDoctor || !selections.receptionist) return
     setSubmitting(true)
-    const record: CastSubmission = {
-      id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      submittedAt: new Date().toISOString(),
-      reviewerName: reviewerName.trim() || 'Co-Founder',
-      note: note.trim(),
+    setSubmitError('')
+
+    const res = await submitApprovalToSupabase({
+      reviewerName,
+      note,
       seriousDoctorId: selections.seriousDoctor,
       funnyDoctorId: selections.funnyDoctor,
       receptionistId: selections.receptionist,
-      source: 'local',
+    })
+
+    setSubmitting(false)
+    if (!res.ok || !res.record) {
+      setSubmitError(res.error || 'Could not save approval. Please check your connection and try again.')
+      return
     }
 
-    saveLocalSubmission(record)
-    const ok = await publishSubmissionToCloud(record)
-    setCloudSynced(ok)
-    setSubmittedRecord(record)
-    const token = encodeReceipt(record)
-    window.location.hash = `#receipt=${token}`
+    setSubmittedRecord(res.record)
     setView('submitted')
-    setSubmitting(false)
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
-
-  const receiptUrl = useMemo(() => {
-    if (!submittedRecord) return ''
-    const base = window.location.href.split('#')[0]
-    return `${base}#receipt=${encodeReceipt(submittedRecord)}`
-  }, [submittedRecord])
 
   const handleCopy = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2200)
     } catch {
       const ta = document.createElement('textarea')
       ta.value = text
@@ -309,39 +313,19 @@ export default function App() {
       ta.select()
       document.execCommand('copy')
       ta.remove()
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2200)
     }
+    setCopied(true)
+    setTimeout(() => setCopied(false), 2200)
   }
 
   const handleAdminUnlock = async (e: React.FormEvent) => {
     e.preventDefault()
-    setAuthError('')
-    const hash = await sha256Hex(passcodeInput.trim())
-    if (hash === ADMIN_PASSCODE_HASH) {
-      setAdminUnlocked(true)
-      setAdminAuth(true)
-      setPasscodeInput('')
-    } else {
-      setAuthError('Incorrect passcode. Please try again.')
-    }
-  }
-
-  const handleImportReceipt = () => {
-    setImportMessage('')
-    const decoded = decodeReceipt(importInput)
-    if (!decoded) {
-      setImportMessage('Invalid receipt link or code.')
-      return
-    }
-    saveLocalSubmission(decoded)
-    setImportInput('')
-    setImportMessage(`Imported approval from ${decoded.reviewerName}.`)
-    loadAdminData()
+    await loadAdminFromSupabase(passcodeInput.trim(), true)
+    setPasscodeInput('')
   }
 
   const handleDownloadJson = () => {
-    const blob = new Blob([JSON.stringify(submissions, null, 2)], { type: 'application/json' })
+    const blob = new Blob([JSON.stringify({ approvals, events }, null, 2)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
@@ -358,6 +342,24 @@ export default function App() {
     ],
     [selections],
   )
+
+  const breakdownByStep = useMemo(() => {
+    return SELECTION_STEPS.map((step) => {
+      const rows = step.options.map((char) => {
+        const finalVotes = approvals.filter((a) => {
+          if (step.key === 'seriousDoctor') return a.seriousDoctorId === char.id
+          if (step.key === 'funnyDoctor') return a.funnyDoctorId === char.id
+          return a.receptionistId === char.id
+        }).length
+        const selectClicks = events.filter((e) => e.characterId === char.id && e.eventType === 'select').length
+        const previewClicks = events.filter((e) => e.characterId === char.id && e.eventType === 'preview').length
+        return { char, finalVotes, selectClicks, previewClicks }
+      })
+      const maxVotes = Math.max(1, ...rows.map((r) => r.finalVotes))
+      const maxClicks = Math.max(1, ...rows.map((r) => r.selectClicks))
+      return { step, rows, maxVotes, maxClicks }
+    })
+  }, [approvals, events])
 
   return (
     <div className="min-h-screen bg-[#F6F5F1] text-slate-900">
@@ -419,7 +421,6 @@ export default function App() {
         {/* ==================== WIZARD VIEW ==================== */}
         {view === 'wizard' && (
           <>
-            {/* Compact Step Pills */}
             <nav aria-label="Approval steps" className="mb-6 flex items-center gap-2 overflow-x-auto pb-1">
               {['Serious Dr', 'Funny Dr', 'Receptionist', 'Review'].map((label, idx) => {
                 const done =
@@ -466,7 +467,6 @@ export default function App() {
               })}
             </nav>
 
-            {/* Step 1-3: Pick 1 of 3 */}
             {currentStep && (
               <section key={currentStep.key} className="space-y-6">
                 <div className="max-w-2xl">
@@ -492,8 +492,8 @@ export default function App() {
                       key={char.id}
                       character={char}
                       selected={selections[currentStep.key] === char.id}
-                      onSelect={() => setSelections((prev) => ({ ...prev, [currentStep.key]: char.id }))}
-                      onPreview={setPreviewChar}
+                      onSelect={() => handleSelectCharacter(currentStep.key, char)}
+                      onPreview={(c) => handlePreviewCharacter(c, currentStep.key)}
                     />
                   ))}
                 </div>
@@ -505,7 +505,6 @@ export default function App() {
               </section>
             )}
 
-            {/* Step 4: Review & Submit */}
             {stepIndex === 3 && (
               <section className="space-y-8">
                 <div className="max-w-2xl">
@@ -521,7 +520,6 @@ export default function App() {
                   </p>
                 </div>
 
-                {/* Selected 3 Leads */}
                 <div className="rounded-3xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6">
                   <div className="mb-4 flex items-center justify-between">
                     <h2 className="text-sm font-bold uppercase tracking-wider text-teal-800">
@@ -554,14 +552,17 @@ export default function App() {
                               Edit
                             </button>
                           </div>
-                          <CharacterCard character={char} onPreview={setPreviewChar} compact />
+                          <CharacterCard
+                            character={char}
+                            onPreview={(c) => handlePreviewCharacter(c, SELECTION_STEPS[idx].key)}
+                            compact
+                          />
                         </div>
                       ) : null,
                     )}
                   </div>
                 </div>
 
-                {/* Locked-in 6 Patients */}
                 <div className="rounded-3xl border border-slate-200 bg-white p-4 shadow-xs sm:p-6">
                   <div className="mb-4 flex items-center gap-2">
                     <Users className="h-4 w-4 text-teal-700" />
@@ -573,23 +574,32 @@ export default function App() {
                   <p className="mb-2.5 text-xs font-semibold text-slate-500">Female Patients (3)</p>
                   <div className="mb-5 grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
                     {LOCKED_FEMALE_PATIENTS.map((p) => (
-                      <CharacterCard key={p.id} character={p} onPreview={setPreviewChar} compact />
+                      <CharacterCard
+                        key={p.id}
+                        character={p}
+                        onPreview={(c) => handlePreviewCharacter(c, 'femalePatient')}
+                        compact
+                      />
                     ))}
                   </div>
 
                   <p className="mb-2.5 text-xs font-semibold text-slate-500">Male Patients (3)</p>
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
                     {LOCKED_MALE_PATIENTS.map((p) => (
-                      <CharacterCard key={p.id} character={p} onPreview={setPreviewChar} compact />
+                      <CharacterCard
+                        key={p.id}
+                        character={p}
+                        onPreview={(c) => handlePreviewCharacter(c, 'malePatient')}
+                        compact
+                      />
                     ))}
                   </div>
                 </div>
 
-                {/* Optional Reviewer Info */}
                 <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6">
                   <h2 className="text-base font-bold text-slate-900">Your Details (Optional)</h2>
                   <p className="mt-0.5 text-xs text-slate-500">
-                    Add your name or any quick note for Deep before submitting.
+                    Add your name or any quick feedback before submitting.
                   </p>
                   <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
                     <div>
@@ -619,13 +629,18 @@ export default function App() {
                       />
                     </div>
                   </div>
+                  {submitError && (
+                    <p className="mt-3 rounded-xl bg-rose-50 px-3.5 py-2 text-xs font-medium text-rose-700">
+                      {submitError}
+                    </p>
+                  )}
                 </div>
               </section>
             )}
           </>
         )}
 
-        {/* ==================== SUBMITTED / RECEIPT VIEW ==================== */}
+        {/* ==================== SUBMITTED VIEW ==================== */}
         {view === 'submitted' && submittedRecord && (
           <section className="mx-auto max-w-3xl space-y-6">
             <div className="rounded-3xl border border-teal-200 bg-white p-6 text-center shadow-xs sm:p-8">
@@ -633,24 +648,16 @@ export default function App() {
                 <CheckCircle2 className="h-8 w-8" />
               </div>
               <h1 className="text-2xl font-extrabold tracking-tight text-slate-900 sm:text-3xl">
-                Cast Approval Submitted
+                Thank you! Approval Saved
               </h1>
               <p className="mx-auto mt-2 max-w-lg text-sm text-slate-600">
-                Thank you, <span className="font-semibold text-slate-900">{submittedRecord.reviewerName}</span>. Your
-                approved Apoinza lead characters have been recorded for the team.
+                Your choices have been saved permanently. Deep can see them immediately in the Admin dashboard—no need
+                to share any link.
               </p>
-
-              {cloudSynced === true && (
-                <div className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800 ring-1 ring-emerald-200">
-                  <Check className="h-3.5 w-3.5" />
-                  Synced live to Admin Dashboard
-                </div>
-              )}
-              {cloudSynced === false && (
-                <div className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800 ring-1 ring-amber-200">
-                  Saved locally — please send the WhatsApp/receipt link below to Deep
-                </div>
-              )}
+              <div className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800 ring-1 ring-emerald-200">
+                <Database className="h-3.5 w-3.5" />
+                Stored permanently in Supabase
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -672,49 +679,31 @@ export default function App() {
               })}
             </div>
 
-            <div className="flex flex-col gap-3 rounded-3xl border border-slate-200 bg-white p-5 shadow-xs sm:flex-row sm:items-center sm:justify-between">
-              <div className="text-left">
-                <p className="text-sm font-bold text-slate-900">Share Backup Receipt</p>
-                <p className="text-xs text-slate-500">Permanent link with your exact picks + timestamp.</p>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleCopy(receiptUrl)}
-                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm font-semibold text-slate-800 transition hover:bg-slate-100 sm:flex-none"
-                >
-                  {copied ? <ClipboardCheck className="h-4 w-4 text-teal-700" /> : <Copy className="h-4 w-4" />}
-                  {copied ? 'Copied Link' : 'Copy Link'}
-                </button>
-                <a
-                  href={`https://wa.me/?text=${encodeURIComponent(buildSummaryText(submittedRecord, receiptUrl))}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-800 sm:flex-none"
-                >
-                  <Share2 className="h-4 w-4" />
-                  Share on WhatsApp
-                </a>
-              </div>
-            </div>
-
-            <div className="text-center">
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => handleCopy(buildSummaryText(submittedRecord))}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 transition hover:bg-slate-50"
+              >
+                {copied ? <ClipboardCheck className="h-4 w-4 text-teal-700" /> : <Copy className="h-4 w-4" />}
+                {copied ? 'Copied Summary' : 'Copy Summary'}
+              </button>
               <button
                 type="button"
                 onClick={() => {
                   setStepIndex(0)
                   goWizard()
                 }}
-                className="text-xs font-semibold text-slate-500 underline-offset-2 hover:text-teal-800 hover:underline"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-800"
               >
-                Start a new selection
+                Pick Again
               </button>
             </div>
           </section>
         )}
 
         {/* ==================== ADMIN VIEW ==================== */}
-        {view === 'admin' && !adminAuth && (
+        {view === 'admin' && !adminUnlocked && (
           <section className="mx-auto max-w-md py-8">
             <form
               onSubmit={handleAdminUnlock}
@@ -725,7 +714,7 @@ export default function App() {
               </div>
               <h1 className="text-xl font-extrabold tracking-tight text-slate-900">Admin Access</h1>
               <p className="mt-1 text-sm text-slate-500">
-                Enter your admin passcode to view the co-founder&apos;s approved cast selections.
+                Enter your passcode to load live approvals and click tracking from Supabase.
               </p>
 
               <div className="mt-5">
@@ -746,35 +735,37 @@ export default function App() {
 
               <button
                 type="submit"
-                className="mt-5 w-full rounded-xl bg-teal-700 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-800"
+                disabled={loadingAdmin}
+                className="mt-5 w-full rounded-xl bg-teal-700 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-800 disabled:opacity-60"
               >
-                Unlock Admin Dashboard
+                {loadingAdmin ? 'Verifying…' : 'Unlock Admin Dashboard'}
               </button>
             </form>
           </section>
         )}
 
-        {view === 'admin' && adminAuth && (
+        {view === 'admin' && adminUnlocked && (
           <section className="space-y-6">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">Approval Dashboard</h1>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  {adminCloudOk === true ? 'Live cloud sync active' : adminCloudOk === false ? 'Offline / local mode' : 'Checking cloud…'}
-                  {lastSyncedAt ? ` · Last checked ${lastSyncedAt}` : ''}
+                <p className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
+                  <Database className="h-3.5 w-3.5 text-teal-700" />
+                  Connected to Supabase · {approvals.length} approvals · {events.length} tracked clicks
+                  {lastSyncedAt ? ` · Updated ${lastSyncedAt}` : ''}
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick={loadAdminData}
+                  onClick={() => void loadAdminFromSupabase(adminPasscode, false)}
                   disabled={loadingAdmin}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 shadow-xs transition hover:bg-slate-50 disabled:opacity-60"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${loadingAdmin ? 'animate-spin' : ''}`} />
                   Refresh
                 </button>
-                {submissions.length > 0 && (
+                {(approvals.length > 0 || events.length > 0) && (
                   <button
                     type="button"
                     onClick={handleDownloadJson}
@@ -787,8 +778,9 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    saveAdminPasscode('')
+                    setAdminPasscode('')
                     setAdminUnlocked(false)
-                    setAdminAuth(false)
                   }}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-rose-700 shadow-xs transition hover:bg-rose-50"
                 >
@@ -798,139 +790,199 @@ export default function App() {
               </div>
             </div>
 
-            {submissions.length === 0 ? (
+            {/* Latest Approval Highlight */}
+            {approvals.length === 0 ? (
               <div className="rounded-3xl border border-dashed border-slate-300 bg-white p-10 text-center">
-                <p className="text-base font-bold text-slate-800">No submissions yet</p>
+                <p className="text-base font-bold text-slate-800">No final submissions yet</p>
                 <p className="mx-auto mt-1 max-w-md text-sm text-slate-500">
-                  Once the co-founder picks his 3 characters and hits Submit, his approval will appear right here.
+                  Once the co-founder clicks Submit, his permanent approval appears here. Even before he submits, his
+                  clicks are tracked below.
                 </p>
               </div>
             ) : (
-              <>
-                {/* Latest Approval Highlight */}
-                {(() => {
-                  const latest = submissions[0]
-                  const latestUrl = `${window.location.href.split('#')[0]}#receipt=${encodeReceipt(latest)}`
-                  return (
-                    <div className="rounded-3xl border border-teal-200 bg-white p-5 shadow-xs sm:p-6">
-                      <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                        <div>
-                          <span className="inline-flex items-center gap-1.5 rounded-full bg-teal-50 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-teal-800">
-                            Latest Approved Cast
+              (() => {
+                const latest = approvals[0]
+                return (
+                  <div className="rounded-3xl border border-teal-200 bg-white p-5 shadow-xs sm:p-6">
+                    <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-teal-50 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-teal-800">
+                          Latest Approved Cast
+                        </span>
+                        <h2 className="mt-1.5 text-lg font-extrabold text-slate-900">
+                          {latest.reviewerName}{' '}
+                          <span className="text-xs font-medium text-slate-500">
+                            · {new Date(latest.submittedAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
                           </span>
-                          <h2 className="mt-1.5 text-lg font-extrabold text-slate-900">
-                            {latest.reviewerName}{' '}
-                            <span className="text-xs font-medium text-slate-500">
-                              · {new Date(latest.submittedAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
-                            </span>
-                          </h2>
-                          {latest.note && (
-                            <p className="mt-1 text-sm text-slate-600">&ldquo;{latest.note}&rdquo;</p>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleCopy(buildSummaryText(latest, latestUrl))}
-                          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-teal-800"
-                        >
-                          {copied ? <ClipboardCheck className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                          {copied ? 'Copied Summary' : 'Copy Summary'}
-                        </button>
+                        </h2>
+                        {latest.note && <p className="mt-1 text-sm text-slate-600">&ldquo;{latest.note}&rdquo;</p>}
                       </div>
-
-                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                        {[
-                          { label: 'Serious Doctor', id: latest.seriousDoctorId },
-                          { label: 'Funny Doctor', id: latest.funnyDoctorId },
-                          { label: 'Receptionist', id: latest.receptionistId },
-                        ].map((pick) => {
-                          const c = findCharacterById(pick.id)
-                          if (!c) return null
-                          return (
-                            <div key={pick.label} className="rounded-2xl border border-slate-200 bg-slate-50 p-2">
-                              <p className="mb-1.5 px-1 text-[11px] font-bold uppercase tracking-wider text-teal-800">
-                                {pick.label}
-                              </p>
-                              <CharacterCard character={c} onPreview={setPreviewChar} compact />
-                            </div>
-                          )
-                        })}
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(buildSummaryText(latest))}
+                        className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-teal-800"
+                      >
+                        {copied ? <ClipboardCheck className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                        {copied ? 'Copied Summary' : 'Copy Summary'}
+                      </button>
                     </div>
-                  )
-                })()}
 
-                {/* All Submissions Table */}
-                <div className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-xs">
-                  <div className="border-b border-slate-100 px-5 py-3.5">
-                    <h3 className="text-sm font-bold text-slate-900">Submission History ({submissions.length})</h3>
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                      {[
+                        { label: 'Serious Doctor', id: latest.seriousDoctorId },
+                        { label: 'Funny Doctor', id: latest.funnyDoctorId },
+                        { label: 'Receptionist', id: latest.receptionistId },
+                      ].map((pick) => {
+                        const c = findCharacterById(pick.id)
+                        if (!c) return null
+                        return (
+                          <div key={pick.label} className="rounded-2xl border border-slate-200 bg-slate-50 p-2">
+                            <p className="mb-1.5 px-1 text-[11px] font-bold uppercase tracking-wider text-teal-800">
+                              {pick.label}
+                            </p>
+                            <CharacterCard character={c} onPreview={setPreviewChar} compact />
+                          </div>
+                        )
+                      })}
+                    </div>
                   </div>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-sm">
-                      <thead className="bg-slate-50 text-xs uppercase tracking-wider text-slate-500">
-                        <tr>
-                          <th className="px-4 py-3 font-semibold">Reviewer</th>
-                          <th className="px-4 py-3 font-semibold">Serious Dr</th>
-                          <th className="px-4 py-3 font-semibold">Funny Dr</th>
-                          <th className="px-4 py-3 font-semibold">Receptionist</th>
-                          <th className="px-4 py-3 font-semibold">When</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {submissions.map((sub) => (
-                          <tr key={sub.id} className="hover:bg-slate-50/70">
-                            <td className="px-4 py-3 font-semibold text-slate-900">
-                              {sub.reviewerName}
-                              {sub.note && <p className="text-xs font-normal text-slate-500">{sub.note}</p>}
-                            </td>
-                            <td className="px-4 py-3 text-slate-700">
-                              {findCharacterById(sub.seriousDoctorId)?.name || sub.seriousDoctorId}
-                            </td>
-                            <td className="px-4 py-3 text-slate-700">
-                              {findCharacterById(sub.funnyDoctorId)?.name || sub.funnyDoctorId}
-                            </td>
-                            <td className="px-4 py-3 text-slate-700">
-                              {findCharacterById(sub.receptionistId)?.name || sub.receptionistId}
-                            </td>
-                            <td className="whitespace-nowrap px-4 py-3 text-xs text-slate-500">
-                              {new Date(sub.submittedAt).toLocaleString('en-IN', {
-                                dateStyle: 'short',
-                                timeStyle: 'short',
-                              })}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              </>
+                )
+              })()
             )}
 
-            {/* Permanent Receipt Importer */}
-            <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-xs">
-              <h3 className="text-sm font-bold text-slate-900">Import Receipt Link (Permanent Backup)</h3>
-              <p className="mt-0.5 text-xs text-slate-500">
-                Paste any shared receipt link from WhatsApp to save it permanently inside this browser.
-              </p>
-              <div className="mt-3 flex flex-col gap-2 sm:flex-row">
-                <input
-                  type="text"
-                  value={importInput}
-                  onChange={(e) => setImportInput(e.target.value)}
-                  placeholder="https://...#receipt=..."
-                  className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm outline-none focus:border-teal-600 focus:bg-white"
-                />
-                <button
-                  type="button"
-                  onClick={handleImportReceipt}
-                  className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800"
-                >
-                  Import
-                </button>
+            {/* Per-Character Vote & Click Breakdown */}
+            <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6">
+              <div className="mb-4 flex items-center gap-2">
+                <BarChart3 className="h-4 w-4 text-teal-700" />
+                <h2 className="text-sm font-bold uppercase tracking-wider text-slate-800">
+                  Votes &amp; Click Tracking by Character
+                </h2>
               </div>
-              {importMessage && <p className="mt-2 text-xs font-medium text-teal-700">{importMessage}</p>}
+              <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
+                {breakdownByStep.map(({ step, rows, maxVotes, maxClicks }) => (
+                  <div key={step.key} className="rounded-2xl border border-slate-100 bg-slate-50/70 p-4">
+                    <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-slate-600">
+                      {step.shortTitle}
+                    </h3>
+                    <div className="space-y-3">
+                      {rows.map(({ char, finalVotes, selectClicks, previewClicks }) => (
+                        <div key={char.id}>
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-semibold text-slate-900">{char.name}</span>
+                            <span className="tabular-nums text-slate-500">
+                              <strong className="text-teal-800">{finalVotes}</strong> vote{finalVotes === 1 ? '' : 's'} ·{' '}
+                              {selectClicks} tap{selectClicks === 1 ? '' : 's'} · {previewClicks} zoom
+                            </span>
+                          </div>
+                          <div className="mt-1 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                            <div
+                              className="h-full rounded-full bg-teal-700 transition-all"
+                              style={{
+                                width: `${
+                                  finalVotes > 0
+                                    ? Math.round((finalVotes / maxVotes) * 100)
+                                    : selectClicks > 0
+                                      ? Math.round((selectClicks / maxClicks) * 45)
+                                      : 0
+                                }%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
+
+            {/* Submission History */}
+            {approvals.length > 0 && (
+              <div className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-xs">
+                <div className="border-b border-slate-100 px-5 py-3.5">
+                  <h3 className="text-sm font-bold text-slate-900">Submission History ({approvals.length})</h3>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead className="bg-slate-50 text-xs uppercase tracking-wider text-slate-500">
+                      <tr>
+                        <th className="px-4 py-3 font-semibold">Reviewer</th>
+                        <th className="px-4 py-3 font-semibold">Serious Dr</th>
+                        <th className="px-4 py-3 font-semibold">Funny Dr</th>
+                        <th className="px-4 py-3 font-semibold">Receptionist</th>
+                        <th className="px-4 py-3 font-semibold">When</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {approvals.map((sub) => (
+                        <tr key={sub.id} className="hover:bg-slate-50/70">
+                          <td className="px-4 py-3 font-semibold text-slate-900">
+                            {sub.reviewerName}
+                            {sub.note && <p className="text-xs font-normal text-slate-500">{sub.note}</p>}
+                          </td>
+                          <td className="px-4 py-3 text-slate-700">
+                            {findCharacterById(sub.seriousDoctorId)?.name || sub.seriousDoctorId}
+                          </td>
+                          <td className="px-4 py-3 text-slate-700">
+                            {findCharacterById(sub.funnyDoctorId)?.name || sub.funnyDoctorId}
+                          </td>
+                          <td className="px-4 py-3 text-slate-700">
+                            {findCharacterById(sub.receptionistId)?.name || sub.receptionistId}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-3 text-xs text-slate-500">
+                            {new Date(sub.submittedAt).toLocaleString('en-IN', {
+                              dateStyle: 'short',
+                              timeStyle: 'short',
+                            })}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Live Click Activity Feed */}
+            {events.length > 0 && (
+              <div className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-xs">
+                <div className="flex items-center gap-2 border-b border-slate-100 px-5 py-3.5">
+                  <Activity className="h-4 w-4 text-teal-700" />
+                  <h3 className="text-sm font-bold text-slate-900">Recent Click Activity ({events.length})</h3>
+                </div>
+                <div className="max-h-72 overflow-y-auto divide-y divide-slate-100">
+                  {events.slice(0, 40).map((ev) => (
+                    <div key={ev.id} className="flex items-center justify-between gap-3 px-5 py-2.5 text-xs">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={[
+                            'rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide',
+                            ev.eventType === 'submit'
+                              ? 'bg-emerald-50 text-emerald-800'
+                              : ev.eventType === 'select'
+                                ? 'bg-teal-50 text-teal-800'
+                                : 'bg-slate-100 text-slate-600',
+                          ].join(' ')}
+                        >
+                          {ev.eventType}
+                        </span>
+                        <span className="font-semibold text-slate-900">{ev.characterName}</span>
+                        <span className="hidden text-slate-400 sm:inline">({ev.stepRole})</span>
+                      </div>
+                      <span className="whitespace-nowrap text-slate-400">
+                        {new Date(ev.createdAt).toLocaleString('en-IN', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                          day: '2-digit',
+                          month: 'short',
+                        })}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
         )}
       </main>
@@ -954,7 +1006,7 @@ export default function App() {
                 ? selections[currentStep.key]
                   ? `Selected: ${findCharacterById(selections[currentStep.key])?.name}`
                   : `Select 1 ${currentStep.shortTitle.toLowerCase()} to continue`
-                : 'Ready to lock in the final cast'}
+                : 'Ready to save the final cast'}
             </div>
 
             {stepIndex < 3 ? (
@@ -975,7 +1027,7 @@ export default function App() {
                 className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-teal-700 px-6 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-teal-800 disabled:opacity-60 sm:flex-none"
               >
                 <CheckCircle2 className="h-4 w-4" />
-                {submitting ? 'Submitting…' : 'Submit Approval'}
+                {submitting ? 'Saving…' : 'Submit Approval'}
               </button>
             )}
           </div>
